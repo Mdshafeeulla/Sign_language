@@ -1,173 +1,94 @@
-import cv2
-import numpy as np
+# app_streamlit.py
+import streamlit as st
 import tensorflow as tf
-import mediapipe as mp
-import os
+import numpy as np
+import cv2
+# Ensure you have a 'preprocess.py' file with the preprocess_hand_image function
+from preprocess import preprocess_hand_image
 
-# --- Configuration Constants ---
-IMG_SIZE = 28
-MODEL_PATH = 'Model/asl_cnn_model.h5'
-PREDICTION_SIZE = 200  # Size for the sub-window showing the processed hand
 
-# The 24 continuous categories (0-23) mapped back to ASL letters (A-I, K-Y)
-ASL_LABELS = {
+# --- Load model ---
+@st.cache_resource
+def load_model():
+    # Load the trained model
+    model = tf.keras.models.load_model("Model/asl_cnn_model.keras")
+    return model
+
+
+model = load_model()
+
+# --- Label mapping (same as training) ---
+LABELS = {
     0: 'A', 1: 'B', 2: 'C', 3: 'D', 4: 'E', 5: 'F', 6: 'G', 7: 'H', 8: 'I',
     9: 'K', 10: 'L', 11: 'M', 12: 'N', 13: 'O', 14: 'P', 15: 'Q', 16: 'R',
     17: 'S', 18: 'T', 19: 'U', 20: 'V', 21: 'W', 22: 'X', 23: 'Y'
 }
 
+# --- Streamlit UI ---
+st.set_page_config(page_title="ASL Gesture Predictor", page_icon="🤟", layout="centered")
 
-def load_prediction_model():
-    """Loads the pre-trained Keras model."""
-    if not os.path.exists(MODEL_PATH):
-        print(f"ERROR: Model file not found at '{MODEL_PATH}'.")
-        print("Please ensure your training script was run successfully and 'asl_cnn_model.h5' exists.")
-        return None
-    try:
-        model = tf.keras.models.load_model(MODEL_PATH)
-        print(f"✅ Successfully loaded model from {MODEL_PATH}")
-        return model
-    except Exception as e:
-        print(f"❌ Failed to load model: {e}")
-        return None
+st.title("🤟 American Sign Language (ASL) Word Recognition")
+st.markdown("""
+Upload **multiple images** of hand gestures (A–Y, excluding J & Z) to form a word.
+**⚠️ Note:** To ensure correct word spelling, please **upload images in the exact order** you want the letters to appear (A then C for "AC").
+""")
 
+# Use accept_multiple_files=True
+uploaded_files = st.file_uploader(
+    "📤 Upload Hand Images (in word order)",
+    type=["jpg", "jpeg", "png"],
+    accept_multiple_files=True
+)
 
-def preprocess_and_predict(model, hand_image_grayscale):
-    """
-    Preprocess hand image to match training data style (smooth grayscale, not binary).
-    """
+if uploaded_files:
 
-    # 1. Crop centering and padding to make square
-    h, w = hand_image_grayscale.shape
-    max_side = max(h, w)
-    square_img = np.zeros((max_side, max_side), dtype=np.uint8)
-    x_start = (max_side - w) // 2
-    y_start = (max_side - h) // 2
-    square_img[y_start:y_start + h, x_start:x_start + w] = hand_image_grayscale
+    predicted_word = ""
+    st.subheader("🖼️ Individual Letter Predictions (Processing Order)")
 
-    # 2. Resize to 28x28 (smooth interpolation)
-    resized_img = cv2.resize(square_img, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+    # Use columns to display predictions neatly
+    cols = st.columns(3)
 
-    # 3. Enhance contrast / normalize lighting
-    resized_img = cv2.equalizeHist(resized_img)
+    # The loop processes files sequentially based on the order Streamlit received them
+    for i, uploaded_file in enumerate(uploaded_files):
+        # --- Read and decode image ---
+        file_bytes = np.asarray(bytearray(uploaded_file.read()), dtype=np.uint8)
+        image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-    # 4. Normalize pixel values (0.0 - 1.0)
-    normalized_img = resized_img.astype('float32') / 255.0
+        # --- Preprocess image ---
+        # NOTE: Make sure your preprocess.py is in the same directory
+        input_tensor, preview_img = preprocess_hand_image(image)
 
-    # 5. Add dimensions for CNN input
-    input_tensor = np.expand_dims(normalized_img, axis=[0, 3])
+        # --- Prediction ---
+        preds = model.predict(input_tensor, verbose=0)
+        label_idx = np.argmax(preds)
+        confidence = preds[0][label_idx]
+        label = LABELS[label_idx]
 
-    # 6. Predict
-    predictions = model.predict(input_tensor, verbose=0)
-    predicted_index = np.argmax(predictions)
-    predicted_letter = ASL_LABELS.get(predicted_index, 'Unknown')
-    confidence = predictions[0][predicted_index]
+        # This concatenates the letters in the correct sequence
+        predicted_word += label
 
-    return predicted_letter, confidence, normalized_img
+        # --- Display individual results in a column ---
+        with cols[i % 3]:
+            st.markdown(f"**Step {i + 1}** (Received First)")
 
+            # Replaced deprecated use_column_width with use_container_width
+            # Added filename to the caption to clarify the input file
+            st.image(
+                image_rgb,
+                caption=f"File: {uploaded_file.name} | Predicts **{label}**",
+                use_container_width=True
+            )
 
-def main():
-    """Initializes camera, runs the real-time prediction loop."""
+            st.success(f"Predicted Letter: **{label}**")
+            st.caption(f"Confidence: {confidence * 100:.2f}%")
 
-    # Load Model
-    model = load_prediction_model()
-    if model is None:
-        return
+    # --- Display Final Word ---
+    st.markdown("---")
+    st.header("✨ Final Word Prediction")
+    st.markdown(f"The model processed **{len(uploaded_files)}** images in sequence.")
+    st.info(f"The ASL gestures spell out the word:")
+    st.success(f"## **{predicted_word}**")
 
-    # Initialize MediaPipe Hands
-    mp_hands = mp.solutions.hands
-    hands = mp_hands.Hands(
-        static_image_mode=False,
-        max_num_hands=1,
-        min_detection_confidence=0.7,
-        min_tracking_confidence=0.5
-    )
-
-    mp_drawing = mp.solutions.drawing_utils
-
-    # Initialize Camera (usually 0 is default)
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("❌ ERROR: Could not open camera. Check permissions or device index.")
-        return
-
-    print("\n--- Real-Time ASL Predictor Active ---")
-    print("Press 'Q' to exit.\n")
-
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            print("⚠️ Ignoring empty camera frame.")
-            break
-
-        # Mirror for natural feel
-        frame = cv2.flip(frame, 1)
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        # Process with MediaPipe
-        results = hands.process(rgb_frame)
-
-        predicted_letter = "No Hand Detected"
-        confidence_text = ""
-
-        # Create placeholder sub-window
-        hand_sub_window = np.zeros((PREDICTION_SIZE, PREDICTION_SIZE, 3), dtype=np.uint8)
-
-        if results.multi_hand_landmarks:
-            for hand_landmarks in results.multi_hand_landmarks:
-                h, w, _ = frame.shape
-                x_min, y_min, x_max, y_max = w, h, 0, 0
-
-                # Find bounding box
-                for lm in hand_landmarks.landmark:
-                    x, y = int(lm.x * w), int(lm.y * h)
-                    x_min, y_min = min(x_min, x), min(y_min, y)
-                    x_max, y_max = max(x_max, x), max(y_max, y)
-
-                # Add padding
-                buffer = 30
-                x_min, y_min = max(0, x_min - buffer), max(0, y_min - buffer)
-                x_max, y_max = min(w, x_max + buffer), min(h, y_max + buffer)
-
-                # Crop ROI
-                hand_roi = frame[y_min:y_max, x_min:x_max]
-                if hand_roi.size > 0:
-                    hand_gray = cv2.cvtColor(hand_roi, cv2.COLOR_BGR2GRAY)
-
-                    # Predict
-                    predicted_letter, confidence, processed_img = preprocess_and_predict(model, hand_gray)
-                    confidence_text = f"Confidence: {confidence * 100:.2f}%"
-
-                    # Prepare display image (enlarged processed view)
-                    display_img = (processed_img * 255).astype(np.uint8)
-                    display_img = cv2.cvtColor(display_img, cv2.COLOR_GRAY2BGR)
-                    hand_sub_window = cv2.resize(display_img, (PREDICTION_SIZE, PREDICTION_SIZE),
-                                                 interpolation=cv2.INTER_AREA)
-
-                    # Draw bounding box and landmarks
-                    cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 0), 2)
-                    mp_drawing.draw_landmarks(frame, hand_landmarks, mp_hands.HAND_CONNECTIONS)
-
-        # --- Display results ---
-        cv2.putText(frame, f"ASL: {predicted_letter}", (50, 50),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3)
-        cv2.putText(frame, confidence_text, (50, 85),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-
-        cv2.putText(hand_sub_window, "Processed Input (28x28)", (10, 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-
-        cv2.imshow('ASL Predictor', frame)
-        cv2.imshow('Hand Sub-Window', hand_sub_window)
-
-        # Quit on 'Q'
-        if cv2.waitKey(5) & 0xFF == ord('q'):
-            break
-
-    hands.close()
-    cap.release()
-    cv2.destroyAllWindows()
-
-
-if __name__ == '__main__':
-    main()
+else:
+    st.info("Please upload a sequence of hand gesture images to form a word.")
